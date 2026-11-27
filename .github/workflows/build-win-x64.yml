@@ -15,6 +15,11 @@ on:
           - Release
           - Beta
           - CI
+      single_file:
+        description: '打包为单文件 exe（像上游 v2.15.1 release 那样）'
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -32,7 +37,7 @@ jobs:
       CONFIGURATION: ${{ inputs.configuration }}
       RID: win-x64
       DOTNET: dotnet
-      ASSET_NAME: PCL2_CE_${{ inputs.configuration }}_windows_x64
+      ASSET_NAME: PCL2_CE_${{ inputs.configuration }}_x64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,7 +52,41 @@ jobs:
       # 注意：这里用相对路径调用 dotnet publish，不要引入 scripts/publish.sh。
       # 该脚本把 msys 绝对路径（/d/a/...）传给原生 dotnet.exe，在 windows runner 上
       # 会被转换坏，导致项目引用解析失败并报 NU1201 "does not support any target frameworks"。
-      - name: Publish
+      #
+      # 单文件模式下 verify-artifact.sh 会失败：它要求原生库（av_libglesv2.dll 等）
+      # 出现在产物顶层，而单文件会把它们嵌进 exe 并在首次启动时自解压到 %TEMP%\.net\。
+      - name: Publish (single-file exe)
+        if: inputs.single_file
+        shell: bash
+        env:
+          PCL_WRITE_SECRET: '1'
+          PCL_MS_CLIENT_ID: ${{ secrets.CLIENT_ID || '' }}
+          PCL_CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY || '' }}
+          PCL_SENTRY_DSN: ${{ secrets.SENTRY_DSN || '' }}
+          PCL_GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          dotnet publish PCL.Launcher/PCL.Launcher.csproj \
+            -c "$CONFIGURATION" -r "$RID" -p:Platform=x64 \
+            --no-self-contained \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:EnableCompressionInSingleFile=true \
+            -p:DebugType=None -p:DebugSymbols=false \
+            -o "dist/publish"
+          EXE="dist/publish/PCL.Launcher.exe"
+          test -f "$EXE"
+          mkdir -p dist
+          cp "$EXE" "dist/$ASSET_NAME.exe"
+          SIZE=$(stat -c%s "dist/$ASSET_NAME.exe")
+          echo "single file: dist/$ASSET_NAME.exe  $((SIZE / 1024 / 1024)) MB"
+          if [ "$SIZE" -lt 10485760 ]; then
+            echo "::error::单文件产物异常偏小（$SIZE bytes），可能未包含原生库"
+            exit 1
+          fi
+
+      - name: Publish (folder)
+        if: ${{ !inputs.single_file }}
         shell: bash
         env:
           PCL_WRITE_SECRET: '1'
@@ -64,14 +103,26 @@ jobs:
           find "dist/$RID" -name '*.pdb' -delete
           bash scripts/verify-artifact.sh "$RID" "dist/$RID"
 
-      - name: Package zip
+      - name: Package zip (folder mode)
+        if: ${{ !inputs.single_file }}
         shell: pwsh
         run: |
           $zip = "dist/$env:ASSET_NAME.zip"
           Compress-Archive -Path "dist/$env:RID/*" -DestinationPath $zip -Force
           Get-Item $zip | Select-Object Name, @{n = 'SizeMB'; e = { [math]::Round($_.Length / 1MB, 1) } }
 
-      - name: Upload artifact
+      # 单文件模式：Artifacts 本身就是 zip，所以直接传 exe，下载后只有一层 zip、里面一个 exe。
+      - name: Upload artifact (single-file)
+        if: inputs.single_file
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.ASSET_NAME }}
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload artifact (folder)
+        if: ${{ !inputs.single_file }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.ASSET_NAME }}
