@@ -1,0 +1,80 @@
+name: Build Windows x64
+
+# 单平台快速构建：只出 win-x64，注入 Secrets（微软正版登录 / CurseForge 可用），产物作为 Artifact 下载。
+# 用法：Actions → Build Windows x64 → Run workflow。
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: '构建配置'
+        required: true
+        default: Release
+        type: choice
+        options:
+          - Release
+          - Beta
+          - CI
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-win-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: win-x64 (${{ inputs.configuration }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CONFIGURATION: ${{ inputs.configuration }}
+      RID: win-x64
+      DOTNET: dotnet
+      ASSET_NAME: PCL2_CE_${{ inputs.configuration }}_windows_x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 11.0.x
+
+      # 注意：这里用相对路径调用 dotnet publish，不要引入 scripts/publish.sh。
+      # 该脚本把 msys 绝对路径（/d/a/...）传给原生 dotnet.exe，在 windows runner 上
+      # 会被转换坏，导致项目引用解析失败并报 NU1201 "does not support any target frameworks"。
+      - name: Publish
+        shell: bash
+        env:
+          PCL_WRITE_SECRET: '1'
+          PCL_MS_CLIENT_ID: ${{ secrets.CLIENT_ID || '' }}
+          PCL_CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY || '' }}
+          PCL_SENTRY_DSN: ${{ secrets.SENTRY_DSN || '' }}
+          PCL_GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          dotnet publish PCL.Launcher/PCL.Launcher.csproj \
+            -c "$CONFIGURATION" -r "$RID" -p:Platform=x64 \
+            --no-self-contained \
+            -o "dist/$RID"
+          find "dist/$RID" -name '*.pdb' -delete
+          bash scripts/verify-artifact.sh "$RID" "dist/$RID"
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $zip = "dist/$env:ASSET_NAME.zip"
+          Compress-Archive -Path "dist/$env:RID/*" -DestinationPath $zip -Force
+          Get-Item $zip | Select-Object Name, @{n = 'SizeMB'; e = { [math]::Round($_.Length / 1MB, 1) } }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.ASSET_NAME }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
