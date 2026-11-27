@@ -71,7 +71,6 @@ jobs:
             --no-self-contained \
             -p:PublishSingleFile=true \
             -p:IncludeNativeLibrariesForSelfExtract=true \
-            -p:EnableCompressionInSingleFile=true \
             -p:DebugType=None -p:DebugSymbols=false \
             -o "dist/publish"
           EXE="dist/publish/PCL.Launcher.exe"
